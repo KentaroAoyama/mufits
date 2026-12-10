@@ -14,6 +14,7 @@ from tqdm import tqdm
 from pyproj import Transformer
 from shapely.geometry.polygon import Polygon
 from matplotlib import pyplot as plt
+from matplotlib.ticker import MultipleLocator, MaxNLocator
 
 from constants import (ORIGIN,
                        DXYZ,
@@ -123,6 +124,7 @@ def calc_magnetic_field(curpth: PathLike,
                         savedir: Optional[PathLike]=None,
                         t0: float=0.0,
                         obs_points: Optional[Tuple[float, float]]=(len(xc_ls), len(yc_ls)),
+                        constant_elv: Optional[float]=None,
                         ) -> Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
     global m_props
     global xc_ls, yc_ls
@@ -130,16 +132,19 @@ def calc_magnetic_field(curpth: PathLike,
     xc_ls = np.linspace(min(xc_ls), max(xc_ls), obs_points[0])
     yc_ls = np.linspace(min(yc_ls), max(yc_ls), obs_points[1])
     XX_OBS, YY_OBS = np.meshgrid(xc_ls, yc_ls)
-    ZZ_OBS = np.zeros_like(XX_OBS)
-    for i in range(NX):
-        for j in range(NY):
-            z = 0.0
-            for k in range(NZ):
-                m = calc_m(i,j,k,NX,NY)
-                if topo_ls[m] in IDX_SUBSURF:
-                    ZZ_OBS[j][i] = z - 1.5
-                    break
-                z += DXYZ[2][k]
+    if isinstance(constant_elv, float):
+        ZZ_OBS = np.full(XX_OBS.shape, constant_elv)
+    else:
+        ZZ_OBS = np.zeros_like(XX_OBS)
+        for i in range(NX):
+            for j in range(NY):
+                z = 0.0
+                for k in range(NZ):
+                    m = calc_m(i,j,k,NX,NY)
+                    if topo_ls[m] in IDX_SUBSURF:
+                        ZZ_OBS[j][i] = z - 1.5
+                        break
+                    z += DXYZ[2][k]
 
     m_ls = []
     for m, dct in m_props.items():
@@ -149,6 +154,7 @@ def calc_magnetic_field(curpth: PathLike,
     curpth = Path(curpth)
     time, t_ls = load_t(curpth, m_ls)
 
+    savepth = None
     if savedir is not None:
         savedir = Path(savedir)
         makedirs(savedir, exist_ok=True)
@@ -160,7 +166,7 @@ def calc_magnetic_field(curpth: PathLike,
         m_props[m]["TDIFF"] = t-t0
 
     FF = 0.0 * XX_OBS   # initialization of total field 
-    for m, prop in m_props.items():
+    for m, prop in tqdm(m_props.items()):
         bd = prop["BD"]
         tdiff = prop["TDIFF"]
         J = -0.01 * tdiff   # temperature dependency: -0.01 [A/m/K]
@@ -228,11 +234,12 @@ def plt_surface_magnetic(obj: Union[PathLike, Tuple],
                 alpha=0.5,
                 linestyle="dashed")
     # observation points
-    x_ls, y_ls = [], []
-    for _, (x,y) in obs.items():
-        x_ls.append(x)
-        y_ls.append(y)
-    ax.scatter(x_ls, y_ls, s=0.5, c="w")
+    if obs is not None:
+        x_ls, y_ls = [], []
+        for _, (x,y) in obs.items():
+            x_ls.append(x)
+            y_ls.append(y)
+        ax.scatter(x_ls, y_ls, s=0.5, c="w")
     ax.tick_params(labelsize=8)
     ax.set_xlabel("X", fontsize=8)
     ax.set_ylabel("Y", fontsize=8)
@@ -267,7 +274,7 @@ def plt_surface_magnetic_for_dir(cachedir: PathLike) -> None:
                              obs=xy_obs
                              )
 
-def plt_surface_magnetic_dir_time(simdir: PathLike, time_ls: List[float]) -> None:
+def plt_surface_magnetic_dir_time(simdir: PathLike, time_ls: List[float], constant_elv: Optional[float]=None) -> None:
     global m_props
 
     simdir = Path(simdir)
@@ -308,7 +315,8 @@ def plt_surface_magnetic_dir_time(simdir: PathLike, time_ls: List[float]) -> Non
                     continue
                 m_props[m]["T0"] = t0
         if any([isclose(t, time) for t in time_ls]):
-            _, obj = calc_magnetic_field(fpth, obs_points=(len(xc_ls)*10, len(yc_ls)*10))
+            print(f"time: {time}")
+            _, obj = calc_magnetic_field(fpth, obs_points=(len(xc_ls)*10, len(yc_ls)*10),constant_elv=constant_elv)
             plt_surface_magnetic(obj, f"magnetic_highres_{time}.png",crator_coods=(x_crator, y_crator))
 
     return
@@ -410,6 +418,10 @@ def plt_magnetic_graph(simdir: PathLike) -> None:
     return
 
 def plt_magnetic_compare_graph(simdirs: List[PathLike]) -> None:
+
+    focus_start = 1999.0
+    focus_end = focus_start + 10.0
+    
     assert len(simdirs)==2
     shift1, oname_values1 = get_magnetic_field_obspoints(simdirs[0])
     shift2, oname_values2 = get_magnetic_field_obspoints(simdirs[1])
@@ -420,7 +432,7 @@ def plt_magnetic_compare_graph(simdirs: List[PathLike]) -> None:
     makedirs(outdir, exist_ok=True)
     savepth = outdir.joinpath("magnetic_compare.png")
 
-    fig, axes = plt.subplots(1,2)
+    fig, axes = plt.subplots(2, 1, sharex=True)
     _prepare_ticks(plt,axes)
 
     def __clip_sim_data(time_ls, mag_ls, start, shift):
@@ -452,9 +464,21 @@ def plt_magnetic_compare_graph(simdirs: List[PathLike]) -> None:
                    ((obsdata[1]-obsdata[1][0])).tolist(),
                    color="#696969",
                    label="Obs.")
-    axes[0].set_xlabel("Year")
-    axes[0].set_xlim(obsdata[0].min()-1.0, obsdata[0].max()+1.0,)
-    
+
+    xmin = obsdata[0].min()-1.0
+    xmax = obsdata[0].max()+1.0
+    axes[0].set_xlim(xmin, xmax)
+
+    axes[0].axvspan(
+            focus_end, xmax,
+            facecolor="lightgray",
+            alpha=0.25,
+            hatch="///",
+            edgecolor="gray",
+            linewidth=0.0,
+            zorder=0
+        )
+
     # S
     values1 = oname_values1["S"]
     time_ls1, mag_ls1 = values1["time"], values1["mag"]
@@ -473,8 +497,36 @@ def plt_magnetic_compare_graph(simdirs: List[PathLike]) -> None:
                    ((obsdata[1]-obsdata[1][0])).tolist(),
                    color="#696969",
                    label="Obs.")
+    axes[1].set_xlim(xmin, xmax,)
+
+    axes[1].axvspan(
+                focus_end, xmax,
+                facecolor="lightgray",
+                alpha=0.25,
+                hatch="///",
+                edgecolor="gray",
+                linewidth=0.0,
+                zorder=0
+            )
+
+    # X軸の目盛りを5年刻みに設定
+    axes[1].xaxis.set_major_locator(MultipleLocator(5))
+
+    # Y軸の目盛りを整数のみに設定
+    for ax in axes:
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
+    # 上段のX軸の目盛り・数字を非表示
+    axes[0].tick_params(
+        axis="x",
+        which="both",
+        bottom=False,
+        top=False,
+        labelbottom=False
+    )
+
+    # X軸ラベル
     axes[1].set_xlabel("Year")
-    axes[1].set_xlim(obsdata[0].min()-1.0, obsdata[0].max()+1.0,)
 
     plt.subplots_adjust(wspace=0.5)
     fig.savefig(savepth, dpi=200, bbox_inches="tight")
@@ -537,89 +589,4 @@ def test():
     return
 
 if __name__ == "__main__":
-    # plt_magnetic_compare_graph(["/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-    #                             "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-    #                             ])
-
-    plt_surface_magnetic_dir_time("/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d", [3224.284, 7324.284000000001, 14224.284])
-    plt_surface_magnetic_dir_time("/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d", [2646.38, 7696.38, 16026.380000000001])
-
-    dirpth_ls = [
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_25000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d",  #!
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_25000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_15000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_25000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_35000.0_10.0_100000.0_v_d",  #!
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_35000.0_10000.0_v_d",
-        # TODO: brit条件
-                 ]
-    # for dirpth in dirpth_ls:
-    #     # calc_magnetic_dir(dirpth)
-    #     # plt_surface_magnetic_for_dir(dirpth + "/magnetic")
-    #     # img2mov(dirpth+"/tstep/magnetic/surface", ftype="magnetic")
-    #     plt_magnetic_graph(dirpth)
     pass

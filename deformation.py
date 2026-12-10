@@ -56,6 +56,7 @@ from petsc4py import PETSc
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.axes import Axes
+from matplotlib.ticker import MultipleLocator, MaxNLocator
 
 from constants import CACHE_DIR, DXYZ, IDX_LAND, IDX_VENT, IDX_CAP, IDX_CAPVENT, CRS_DEM, CRS_RECT, ORIGIN, POS_GNSS, OUTDIR
 from utils import (stack_from_center,
@@ -437,8 +438,7 @@ def plt_surface_uh(cachepth: PathLike,
 
     # X
     fig, ax = plt.subplots()
-    ax.invert_yaxis()
-    mappable = ax.pcolormesh(xx_fine, yy_fine, values[:,:,0], vmin=-100.0, vmax=100.0)
+    mappable = ax.pcolormesh(xx_fine, -1.0*yy_fine, values[:,:,0], vmin=-100.0, vmax=100.0)
     if crator_coods is not None:
         ax.plot(crator_coods[0],
                 crator_coods[1],
@@ -469,8 +469,7 @@ def plt_surface_uh(cachepth: PathLike,
 
     # Y
     fig, ax = plt.subplots()
-    ax.invert_yaxis()
-    mappable = ax.pcolormesh(xx_fine, yy_fine, -values[:,:,1], vmin=-100.0, vmax=100.0)
+    mappable = ax.pcolormesh(xx_fine, -yy_fine, -values[:,:,1], vmin=-100.0, vmax=100.0)
     if crator_coods is not None:
         ax.plot(crator_coods[0],
                 crator_coods[1],
@@ -500,8 +499,7 @@ def plt_surface_uh(cachepth: PathLike,
 
     # Z
     fig, ax = plt.subplots()
-    ax.invert_yaxis()
-    mappable = ax.pcolormesh(xx_fine, yy_fine, -values[:,:,2], vmin=10.0, vmax=100.0)
+    mappable = ax.pcolormesh(xx_fine, -yy_fine, -values[:,:,2], vmin=10.0, vmax=100.0)
     if crator_coods is not None:
         ax.plot(crator_coods[0],
                 crator_coods[1],
@@ -721,6 +719,8 @@ def plt_baseline_graph(simdir: PathLike) -> Tuple[Figure, Axes]:
 
 def plt_baseline_compare_graph(simdirs: List[PathLike]) -> Tuple[Figure, Axes]:
 
+    focus_start = 1999.0
+    focus_end = focus_start + 10.0
 
     assert len(simdirs)==2
     shift1, time_ls1, d_nw_se_ls1, d_ne_sw_ls1 = calc_baseline_from_singledir(simdirs[0])
@@ -739,7 +739,7 @@ def plt_baseline_compare_graph(simdirs: List[PathLike]) -> Tuple[Figure, Axes]:
     savepth = outdir.joinpath("d_ne_sw_compare.png")
     print(savepth)
 
-    fig, axes = plt.subplots(1,2)
+    fig, axes = plt.subplots(2, 1, sharex=True)
     _prepare_ticks(plt, axes)
     axes[0].plot(time_ls1,
                  d_nw_se_ls1,
@@ -754,11 +754,32 @@ def plt_baseline_compare_graph(simdirs: List[PathLike]) -> Tuple[Figure, Axes]:
                ((obs_nw_se[1]-obs_nw_se[1][0])*100.0).tolist(),
                color="#696969",
                label="Obs.")
-    axes[0].set_xlim(obs_ne_sw[0].min()-1.0,
-                    obs_ne_sw[0].max()+1.0)
-    # ax.set_xscale("log")
-    axes[0].set_xlabel("Year")
 
+    xmin = obs_ne_sw[0].min() - 1.0
+    xmax = obs_ne_sw[0].max() + 1.0
+
+    axes[0].set_xlim(xmin, xmax)
+    axes[0].axvspan(
+                focus_end, xmax,
+                facecolor="lightgray",
+                alpha=0.25,
+                hatch="///",
+                edgecolor="gray",
+                linewidth=0.0,
+                zorder=0
+            )
+    
+    # ax.set_xscale("log")
+
+    axes[0].axvspan(
+        focus_end, xmax,
+        facecolor="lightgray",
+        alpha=0.25,
+        hatch="///",
+        edgecolor="gray",
+        linewidth=0.0,
+        zorder=0
+    )
     axes[1].plot(time_ls1,
             d_ne_sw_ls1,
             color="#808080",
@@ -773,11 +794,40 @@ def plt_baseline_compare_graph(simdirs: List[PathLike]) -> Tuple[Figure, Axes]:
                ((obs_ne_sw[1]-obs_ne_sw[1][0])*100.0).tolist(),
                color="#696969",
                label="Obs.")
-    axes[1].set_xlim(obs_ne_sw[0].min()-1.0,
-                    obs_ne_sw[0].max()+1.0)
+    axes[1].set_xlim(xmin, xmax)
+
+    axes[1].axvspan(
+                    focus_end, xmax,
+                    facecolor="lightgray",
+                    alpha=0.25,
+                    hatch="///",
+                    edgecolor="gray",
+                    linewidth=0.0,
+                    zorder=0
+                )
+    
     # ax.set_xscale("log")
+    # X軸の目盛りを5年刻みに設定
+    axes[1].xaxis.set_major_locator(MultipleLocator(5))
+
+    # Y軸の目盛りを整数のみに設定
+    for ax in axes:
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
+    # 上段のX軸の目盛り・数字を非表示
+    axes[0].tick_params(
+        axis="x",
+        which="both",
+        bottom=False,
+        top=False,
+        labelbottom=False
+    )
+
+    # X軸ラベル
     axes[1].set_xlabel("Year")
-    plt.subplots_adjust(wspace=0.3)
+
+    # 上下のグラフの間隔を調整
+    fig.subplots_adjust(hspace=0.1)
     fig.savefig(outdir.joinpath("d_ne_sw_compare.png"), dpi=200)
     plt.clf()
     plt.close()
@@ -1296,100 +1346,4 @@ def plt_dp0dt2():
     return
 
 if __name__ == "__main__":
-    plt_baseline_compare_graph(["/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-                                "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-                                ])
-    # test4()
-    # plt_dp0dt2()
-    # start = time()
-    # calc_displacement("/mnt/f/tarumai2/900.0_0.1_10000.0_10.0_1.0_v/tmp.0057.SUM",
-    #                   "/mnt/f/tarumai2/900.0_0.1_10000.0_10.0_1.0_v/unrest/900.0_0.1_15000.0_10.0_100000.0_v_d/ITER_1/tmp.1096.SUM",
-                      
-    #                   )
-    # end = time()
-    # print(f"elapsed time: {end-start} s")
-    # calc_uh_timeseries("/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d")
-    dirpth_ls = [
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_25000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_v/unrest/900.0_0.0_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_10000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_100000.0_v/unrest/900.0_0.0_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_1000.0_10000.0_v/unrest/900.0_0.0_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_25000.0_10.0_100000.0_v_d",         #! これより下向き
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_100000.0_v/unrest/900.0_0.0_35000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10.0_v/unrest/900.0_0.0_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_15000.0_10000.0_100000.0_v_d",  #! これより上向き
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_100000.0_v/unrest/900.0_0.0_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.0_10000.0_10000.0_v/unrest/900.0_0.0_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_15000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_20000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_25000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_30000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_100000.0_v/unrest/900.0_0.1_35000.0_10.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_15000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_20000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_25000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_30000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10.0_v/unrest/900.0_0.1_35000.0_10.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_20000.0_10000.0_100000.0_v_d",  #!
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_100000.0_v/unrest/900.0_0.1_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_15000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_20000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_1000.0_10000.0_v/unrest/900.0_0.1_35000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_15000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_20000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_25000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_30000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_100000.0_v/unrest/900.0_0.1_35000.0_10000.0_100000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_15000.0_10000.0_v_d",  #! ↓
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_20000.0_10000.0_v_d",     #! ↑
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_25000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_30000.0_10000.0_v_d",
-        # "/mnt/f/tarumai2/900.0_0.1_10000.0_10000.0_v/unrest/900.0_0.1_35000.0_10000.0_v_d",
-        # TODO: brit条件
-                 ]
-    # for dirpth in dirpth_ls:
-        # print(dirpth)
-        # calc_displacement_dir(dirpth)
-        # plt_surface_uh_for_dir(dirpth + "/displacement")
-        # img2mov(dirpth+"/tstep/displacement/X/", ftype="displacement")
-        # img2mov(dirpth+"/tstep/displacement/Y/", ftype="displacement")
-        # img2mov(dirpth+"/tstep/displacement/Z/", ftype="displacement")
-        # plt_baseline_graph(dirpth)
-    # plt_surface_uh_for_dir("/mnt/f/tarumai2/900.0_0.0_1000.0_10.0_100000.0_v/unrest/900.0_0.0_15000.0_10.0_100000.0_v_d"+"/displacement_lu")
     pass
