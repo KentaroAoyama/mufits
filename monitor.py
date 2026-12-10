@@ -18,6 +18,9 @@ from matplotlib import pyplot as plt
 import matplotlib as mpl
 import cv2
 import pickle
+import ast
+import warnings
+from decimal import Decimal, InvalidOperation
 from tqdm import tqdm
 
 OBSDIR = Path(getcwd()).joinpath("obsdata")
@@ -27,6 +30,8 @@ from constants import (
     DXYZ,
     ORIGIN,
     CACHE_DIR,
+    IDX_LAND,
+    IDX_VENT,
     IDX_AIR,
     IDX_CAP,
     IDX_CAPVENT,
@@ -39,6 +44,7 @@ from constants import (
     POS_SINK,
 )
 from utils import (
+    calc_m,
     calc_ijk,
     stack_from_center,
     stack_from_0,
@@ -50,10 +56,13 @@ from utils import (
     load_snap,
     get_v_ls,
     get_fpth_in_timeseries,
-    get_sumpth_time
+    get_sumpth_time,
+    generate_simple_vent
 )
+from generate_input import modify_file
 
 NX, NY, NZ = len(DXYZ[0]), len(DXYZ[1]), len(DXYZ[2])
+FUMAROLE_IJK: Dict[str, Tuple[int, int, int]] = {}
 
 # mapping for matplotlib
 PROP_NAME_MAP = {"TEMPC": "Temperature (℃)",
@@ -75,6 +84,33 @@ def _prepare_ticks(plt: plt, axes: List[plt.Axes], params: Tuple = (7, 5, 7, 5),
         ax.tick_params(axis="y", which="minor", length=params[3])
         ax.tick_params(labelsize=labelsize)
 
+def get_fumarole_ijk():
+    # set FUMAROLE_IJK
+    global FUMAROLE_IJK
+    # coordinates
+    x = np.array(stack_from_center(DXYZ[0]))
+    y = -1.0 * np.array(stack_from_center(DXYZ[1]))
+
+    transformer = Transformer.from_crs(CRS_DEM, CRS_RECT, always_xy=True)
+    x0, y0 = transformer.transform(ORIGIN[1], ORIGIN[0])
+    coords_fumarole: Dict = {}
+    for name, pos in POS_SINK.items():
+        xtmp, ytmp = transformer.transform(pos[1], pos[0])
+        coords_fumarole.setdefault(name, (xtmp - x0, ytmp - y0))
+
+    cache_topo = CACHE_DIR.joinpath("topo_ls")
+    with open(cache_topo, "rb") as pkf:
+        topo_ls, _ = pickle.load(pkf)
+
+    for name, (xf, yf) in coords_fumarole.items():
+        # get closest grid
+        i = np.argmin(np.square(x - xf))
+        j = np.argmin(np.square(y - yf))
+        for k in range(NZ):
+            m = calc_m(i, j, k, NX, NY)
+            if topo_ls[m] in (IDX_LAND, IDX_VENT, IDX_CAP, IDX_CAPVENT):
+                FUMAROLE_IJK[name] = (i, j, k)
+                break
 
 def calc_prop_diff(props0: Dict, props1: Dict, prop_name: str) -> float:
     v1_ls, v2_ls = get_v_ls(props0, prop_name), get_v_ls(props1, prop_name)
@@ -322,7 +358,11 @@ def plt_single_cs(grid_x: np.ndarray,
                   vmin: float,
                   vmax: float,
                   fpth: PathLike,
-                  flux: Optional[Tuple[np.ndarray, np.ndarray]]=None):
+                  flux: Optional[Tuple[np.ndarray, np.ndarray]]=None,
+                  xlim: Optional[Tuple[float, float]]=None,
+                  ylim: Optional[Tuple[float, float]]=None,
+                  delete_spines: Optional[Tuple[Literal["right","top","bottom", "left"]]]=None,
+                  conduid_bounds: Optional[List[Tuple[Tuple[float, float]]]]=None):
 
     # prop name to universal name (e.g., TEMPC → Temperature (℃))
     if PROP_NAME_MAP.get(prop_name, None):
@@ -351,6 +391,19 @@ def plt_single_cs(grid_x: np.ndarray,
                   scale_units="xy",
                   color="w",
                   )
+    if conduid_bounds is not None:
+        for (x0, y0), (x1,y1) in conduid_bounds:
+            ax.plot([x0,x1],
+                    [y0,y1],
+                    color="gray",
+                    alpha=0.8,
+                    linestyle="dotted"
+                    )
+    ax.set_xlim(xlim),
+    ax.set_ylim(ylim)
+    if delete_spines is not None:
+        for spine in delete_spines:
+            ax.spines[spine].set_visible(False)
     pp = fig.colorbar(mappable, ax=ax, orientation="vertical")
     pp.set_label(prop_name)
     ax.set_aspect("equal")
@@ -359,6 +412,103 @@ def plt_single_cs(grid_x: np.ndarray,
     plt.clf()
     plt.close()
 
+def get_conduit_bounds(axis: Literal["X", "Y", "Z"], index: int) -> List[Tuple[Tuple[float, float]]]:
+    with open(CACHE_DIR.joinpath("topo_ls"), "rb") as pkf:
+        topo_ls, (xc_m, yc_m, zc_m, _, _, _, _) = pickle.load(pkf)
+    with open("./analyze_magnetic_coords/elv_bounds_mufits.pkl", "rb") as pkf:
+        elv_bounds_mufits: Dict = pickle.load(pkf)
+    topo_ls = generate_simple_vent(topo_ls, xc_m, yc_m, zc_m, elv_bounds_mufits)
+    axis = axis.lower()
+    conduit_lines: List[Tuple[Tuple[float, float],
+                              Tuple[float, float]]] = []
+    if axis == "x":
+        # TODO: test
+        i = index
+        y_ls = stack_from_center(DXYZ[1], centroid=False)
+        y_ls.append(sum(DXYZ[1]))
+        h_arr = -np.array(y_ls)
+        z_ls = stack_from_0(DXYZ[2], centroid=False)
+        z_ls.append(sum(DXYZ[2]))
+        v_arr = ORIGIN[2]-np.array(z_ls)
+        for j in range(NY):
+            for k in range(NZ):
+                if topo_ls[calc_m(i, j, k, NX, NY)]!=IDX_VENT:
+                    continue
+                if j > 0 and k < NZ-1:
+                    if topo_ls[calc_m(i,j-1,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[j-1], v_arr[k+1]),
+                                              (h_arr[j-1], v_arr[k])))
+                if j < NY-1 and k < NZ-1:
+                    if topo_ls[calc_m(i,j+1,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[j+1], v_arr[k+1]),
+                                              (h_arr[j+1], v_arr[k])))
+                if k > 0 and j < NY-1:
+                    if topo_ls[calc_m(i,j,k-1,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[j+1], v_arr[k-1]),
+                                              (h_arr[j], v_arr[k-1])))
+                if k < NZ-1 and j < NY-1:
+                    if topo_ls[calc_m(i,j,k+1,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[j+1], v_arr[k+1]),
+                                              (h_arr[j], v_arr[k+1])))
+    if axis == "y":
+        j = index
+        x_ls = stack_from_center(DXYZ[0], centroid=False)
+        x_ls.append(sum(DXYZ[0]))
+        h_arr = np.array(x_ls)
+        z_ls = stack_from_0(DXYZ[2], centroid=False)
+        z_ls.append(sum(DXYZ[2]))
+        v_arr = ORIGIN[2]-np.array(z_ls)
+        for i in range(NX):
+            for k in range(NZ):
+                if topo_ls[calc_m(i, j, k, NX, NY)]!=IDX_VENT:
+                    continue
+                if i > 0 and k < NZ:
+                    if topo_ls[calc_m(i-1,j,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i], v_arr[k+1]),
+                                              (h_arr[i], v_arr[k])))
+                if i < NX-1 and k<NZ:
+                    if topo_ls[calc_m(i+1,j,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i+1], v_arr[k+1]),
+                                              (h_arr[i+1], v_arr[k])))
+                if k > 0 and i < NX:
+                    if topo_ls[calc_m(i,j,k-1,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i], v_arr[k]),
+                                              (h_arr[i+1], v_arr[k])))
+                if k < NZ-1 and i < NX:
+                    if topo_ls[calc_m(i,j,k+1,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i], v_arr[k+1]),
+                                              (h_arr[i+1], v_arr[k+1])))
+    if axis == "z":
+        # TODO: test
+        k = index
+        x_ls = stack_from_center(DXYZ[0], centroid=False)
+        x_ls.append(sum(DXYZ[0]))
+        h_arr = np.array(x_ls)
+        y_ls = stack_from_center(DXYZ[1], centroid=False)
+        y_ls.append(sum(DXYZ[1]))
+        v_arr = -np.array(y_ls)
+        # TODO: test
+        for i in range(NX):
+            for j in range(NY):
+                if topo_ls[calc_m(i,j,k,NX,NY)]!=IDX_VENT:
+                    continue
+                if i > 0 and j < NY-1:
+                    if topo_ls[calc_m(i-1,j,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i-1], v_arr[j]),
+                                              (h_arr[i-1], v_arr[j+1])))
+                if i < NX-1 and j < NY-1:
+                    if topo_ls[calc_m(i-1,j,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i+1], v_arr[j]),
+                                              (h_arr[i+1], v_arr[j+1])))
+                if j > 0 and i < NX-1:
+                    if topo_ls[calc_m(i,j-1,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i], v_arr[j-1]),
+                                              (h_arr[i+1], v_arr[j-1])))
+                if j < NY-1 and i < NX-1:
+                    if topo_ls[calc_m(i,j+1,k,NX,NY)]!=IDX_VENT:
+                        conduit_lines.append(((h_arr[i], v_arr[j+1]),
+                                              (h_arr[i+1], v_arr[j+1])))
+    return conduit_lines
 
 def plot_values(
     v_ls: List[float],
@@ -369,6 +519,10 @@ def plot_values(
     vmax: float = None,
     indexes: Tuple[int] = None,
     flux: Tuple[List[float], List[float], List[float]]=None,
+    xlim: Optional[Tuple[float, float]] = None,
+    ylim: Optional[Tuple[float, float]] = None,
+    delete_spines: Optional[Tuple[Literal["right","top","bottom","left"]]] = None,
+    show_conduit_boundary: Optional[bool] = False,
 ) -> None:
     v_ls = v_ls[: NX*NY*NZ]
     grid_x, grid_y, val_3d = generate_3darr(v_ls, axis)
@@ -378,11 +532,17 @@ def plot_values(
         indexes = list(range(len(val_3d)))
     dirpth = Path(savedir)
     makedirs(dirpth, exist_ok=True)
-    for i in range(len(val_3d)):
+    for i in range(val_3d.shape[0]):
         if indexes is not None:
             if i not in indexes:
                 continue
         fpth = dirpth.joinpath(f"{i}.png")
+        conduid_bounds = None
+        if show_conduit_boundary:
+            index = i
+            if axis in ("Y", "Z"):
+                index = val_3d.shape[0]-1-i
+            conduid_bounds: List[Tuple[Tuple[float, float]]] = get_conduit_bounds(axis, index)
         plt_single_cs(grid_x, 
                       grid_y,
                       val_3d,
@@ -391,7 +551,11 @@ def plot_values(
                       vmin,
                       vmax,
                       fpth,
-                      flux=flux
+                      flux=flux,
+                      xlim=xlim,
+                      ylim=ylim,
+                      delete_spines=delete_spines,
+                      conduid_bounds=conduid_bounds,
                       )
 
 
@@ -413,8 +577,11 @@ def plot_results(
                 prop_name,
                 savedir,
                 axis=ax,
+                xlim=(-2000.0, 2000.0),
                 vmin=vmin,
                 vmax=vmax,
+                delete_spines=['right', 'top', 'bottom', 'left'],
+                show_conduit_boundary=True
             )
 
 def is_converged(cond_dir: Path) -> bool:
@@ -621,39 +788,17 @@ def load_results_and_plt_conv(dirpth: PathLike):
         time_ls, diff_ls = calc_change_rate(props_ls, prop_name)
         plt_conv(time_ls, diff_ls, dirpth.joinpath("tmp").joinpath(f"{prop_name}.png"))
 
-# TODO: get_fumarole_propの呼び出し側
 def get_fumarole_prop(v_ls: List[float], prop_name: str, calc_average: bool = True):
-    # coordinates
-    nx, ny, nz = len(DXYZ[0]), len(DXYZ[1]), len(DXYZ[2])
-    x = np.array(stack_from_center(DXYZ[0]))
-    y = -1.0 * np.array(stack_from_center(DXYZ[1]))
-
-    transformer = Transformer.from_crs(CRS_DEM, CRS_RECT, always_xy=True)
-    x0, y0 = transformer.transform(ORIGIN[1], ORIGIN[0])
-    coords_fumarole: Dict = {}
-    for name, pos in POS_SINK.items():
-        xtmp, ytmp = transformer.transform(pos[1], pos[0])
-        coords_fumarole.setdefault(name, (xtmp - x0, ytmp - y0))
-
-    cache_topo = CACHE_DIR.joinpath("topo_ls")
-    with open(cache_topo, "rb") as pkf:
-        topo_ls, _ = pickle.load(pkf)
 
     props: Dict = {}
-    for name, (xf, yf) in coords_fumarole.items():
-        # get closest grid
-        i = np.argmin(np.square(x - xf))
-        j = np.argmin(np.square(y - yf))
-        for k in range(nz):
-            m = calc_m(i, j, k, nx, ny)
-            if topo_ls[m] in (IDX_LAND, IDX_VENT, IDX_CAP, IDX_CAPVENT):
-                v = v_ls[m]
-                if prop_name == "FLUXK#E":
-                    v *= -1
-                props.setdefault(name, v)
-                break
+    for name, (i, j, k) in FUMAROLE_IJK.items():
+        v = v_ls[calc_m(i, j, k, NX, NY)]
+        if prop_name == "FLUXK#E":
+            v *= -1
+        props.setdefault(name, v)
+    
     # add highest temperature point
-    props.setdefault("1819", v_ls[calc_m(18, 19, 0, nx, ny)])
+    props.setdefault("1819", v_ls[calc_m(18, 19, 0, NX, NY)])
     if calc_average:
         with open(
             Path.cwd().joinpath("analyse_dome_coords").joinpath("m_ls"), "rb"
@@ -669,6 +814,7 @@ def get_fumarole_prop(v_ls: List[float], prop_name: str, calc_average: bool = Tr
         if prop_name == "FLUXK#E":
             _sum = -1.0 * sum(vtmp_ls)
             props.setdefault("Sum", _sum)
+
     return props
 
 
@@ -676,7 +822,9 @@ def get_latest_fumarole_prop(
     cond_dir: PathLike,
     prop_name: str = "TEMPC",
     calc_average: bool = True
-):
+) -> Dict[str, float]:
+    global FUMAROLE_IJK
+    get_fumarole_ijk()
     cond_dir = Path(cond_dir)
     fpth_ls = []
     for i in range(10000):
@@ -688,10 +836,11 @@ def get_latest_fumarole_prop(
     if len(fpth_ls) == 0:
         return
     _, v_ls = load_snap(fpth_ls[-1], [prop_name])[0]
-    props: Dict = get_fumarole_prop(v_ls, prop_name, calc_average)
+    props: Dict[str, float] = get_fumarole_prop(v_ls, prop_name, calc_average)
     with open(cond_dir.joinpath(f"fumarole_{prop_name}.txt"), "w") as f:
         for name, v in props.items():
             f.write(f"{name}: {v}\n")
+    return props
 
 
 def plot_sum_foreach_tstep(
@@ -708,6 +857,7 @@ def plot_sum_foreach_tstep(
     showtime: bool = False,
     minmax: Optional[Tuple] = None,
     diff: bool = False,
+    xlim=(-2000.0,2000.0),
 ):
     # TODO: 下のサブディレクトリを含めてプロットする仕様に変更する
     assert len(axes) == len(idx_ls)
@@ -757,8 +907,8 @@ def plot_sum_foreach_tstep(
                 makedirs(time_dir, exist_ok=True)
                 for idx in idx_ls[k]:
                     fpth = time_dir.joinpath(f"{time}_{idx}.png")
-                    if fpth.exists():
-                        continue
+                    # if fpth.exists():
+                    #     continue
                     vmin: Optional[float]
                     vmax: Optional[float]
                     if minmax is not None:
@@ -770,10 +920,13 @@ def plot_sum_foreach_tstep(
                                   val_3d,
                                   idx,
                                   prop_name,
-                                  showtime,
                                   vmin,
                                   vmax,
-                                  fpth)
+                                  fpth,
+                                  xlim=xlim,
+                                  delete_spines=['right', 'top', 'bottom', 'left'],
+                                  conduid_bounds=get_conduit_bounds(ax, NY-idx-1)
+                                  )
 
 
 def get_obs_props(prop_names: List[str]) -> Dict:
@@ -797,6 +950,87 @@ def get_obs_props(prop_names: List[str]) -> Dict:
     return props
 
 
+def _normalize_fumarole_condition(condition: Dict) -> Dict:
+    """Compare condition dictionaries independently of order/numeric formatting."""
+    numeric_keys = {
+        "temp", "comp1t", "inj_rate", "perm", "cap_scale",
+        "permf_cap", "db", "pfail",
+    }
+    normalized = dict(condition)
+    for key in numeric_keys:
+        value = normalized.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            normalized[key] = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            pass
+    return normalized
+
+
+def get_cached_fumarole_times(
+    simdir: PathLike,
+    cache_fpth: Optional[PathLike] = None,
+) -> Dict:
+    """Read condition-keyed threshold times without modifying either cache file.
+
+    Cache layout: {str(condition): {fumarole: {300.0: days, ...}}}.
+    Missing files/conditions return an empty dictionary with a warning.
+    Supply cache_fpth to select a specific cache instead of the default search.
+    """
+    if cache_fpth is None:
+        filename = "condition_fumarole_times.pkl"
+        candidates = [
+            Path(CACHE_DIR).joinpath(filename),
+            Path(__file__).resolve().parent.joinpath(filename),
+            Path.cwd().joinpath(filename),
+        ]
+        cache_fpth = next((p for p in candidates if p.is_file()), None)
+        if cache_fpth is None:
+            warnings.warn(
+                "condition_fumarole_times.pkl was not found; "
+                "pass cache_fpth explicitly.", RuntimeWarning,
+            )
+            return {}
+    cache_fpth = Path(cache_fpth)
+    if not cache_fpth.is_file():
+        warnings.warn(f"Fumarole cache not found: {cache_fpth}", RuntimeWarning)
+        return {}
+    # Always read-only: never open the existing cache with 'wb'.
+    with open(cache_fpth, "rb") as pkf:
+        cache = pickle.load(pkf)
+    if not isinstance(cache, dict):
+        raise ValueError(f"Expected a condition dictionary in {cache_fpth}")
+
+    # Use the unrest directory itself, not its parent (quiescent conditions).
+    condition = dir_to_condition(Path(simdir))
+    if not isinstance(condition, dict):
+        raise TypeError("dir_to_condition(simdir) must return a condition dictionary")
+    normalized = _normalize_fumarole_condition(condition)
+    matches = []
+    for key, value in cache.items():
+        if not isinstance(key, str):
+            raise ValueError(f"Expected string condition keys in {cache_fpth}")
+        try:
+            cached_condition = ast.literal_eval(key)
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"Invalid condition key in {cache_fpth}: {key}") from exc
+        if not isinstance(cached_condition, dict):
+            raise ValueError(f"Expected a dictionary condition key in {cache_fpth}")
+        if _normalize_fumarole_condition(cached_condition) == normalized:
+            if not isinstance(value, dict):
+                raise ValueError(f"Expected a fumarole dictionary for {key}")
+            matches.append(value)
+    if len(matches) > 1:
+        raise ValueError(f"Multiple cache entries match the condition: {condition}")
+    if matches:
+        return matches[0]
+    warnings.warn(
+        f"No fumarole cache entry for {simdir}: {condition}", RuntimeWarning,
+    )
+    return {}
+
+
 def plot_fumarole_props_foreach_tstep(
     simdir: PathLike,
     prop_names: List[str] = [
@@ -805,15 +1039,28 @@ def plot_fumarole_props_foreach_tstep(
     calc_average: bool = True,
     step: int = 1,
     with_obs: bool = True, 
-    obs_props: Dict = None
+    obs_props: Dict = None,
+    cache_fpth: Optional[PathLike] = None,
+    reference_year: Optional[float] = None,
+    reference_fumarole: str = "Sim.",
+    reference_temp: float = 300.0,
 ):
-    # TODO: 下のサブディレクトリを含めてプロットする仕様に変更する
+    """Plot snapshots, optionally aligning cached threshold time to a year.
+
+    reference_year=None preserves the original 1990-based time axis.
+    For example, reference_year=1999.0 aligns the cached Sim. 300 C time
+    to 1999.0. Threshold times in the cache are in days (not years).
+    The cache contains threshold summaries, not full snapshot time series.
+    """
+    global FUMAROLE_IJK
+    get_fumarole_ijk()
+
     simdir = Path(simdir)
     fpth_ls = get_fpth_in_timeseries(simdir)
+    fumarole_times = get_cached_fumarole_times(simdir, cache_fpth)
 
     if with_obs and obs_props is None:
         obs_props: Dict = get_obs_props(prop_names)
-    
     props: Dict = {}
     time0, time = 0.0, 0.0
     itern0: str = None
@@ -840,7 +1087,22 @@ def plot_fumarole_props_foreach_tstep(
         for i, prop_name in enumerate(prop_names):
             _prop = get_fumarole_prop(prop_ls[i][1], prop_name, calc_average)
             props_time.setdefault(prop_name, _prop)
-    
+
+    start = 1999.0
+    if reference_year is not None:
+        reference_time = 0.0
+        for t in sorted(props.keys()):
+            temp = props[t]["TEMPC"]["1819"]
+            if temp > reference_temp:
+                reference_time = t
+                break
+
+        start = reference_year - reference_time / 365.25
+
+        print("Simulation directory:", simdir)
+        print("Reference time (days):", reference_time)
+        print("Simulation start year:", start)
+
     # plot
     savedir = simdir.joinpath("tstep").joinpath("fumarole")
     makedirs(savedir, exist_ok=True)
@@ -855,7 +1117,7 @@ def plot_fumarole_props_foreach_tstep(
         _dct: Dict = sim_dct.setdefault(prop_name, {})
         _dct.setdefault("time", time_ls)
         _dct.setdefault("name_v", name_v)
-        for name, v_ls in name_v.items():
+        for i, (name, v_ls) in enumerate(name_v.items()):
             fig, ax = plt.subplots()
             ax.plot(time_ls, v_ls)
             figpth = savedir.joinpath(f"{prop_name}_{name}.png")
@@ -875,6 +1137,7 @@ def plot_fumarole_props_foreach_tstep(
     fnames = ["A", "B", "1819"]
     for i, name in enumerate(fnames):
         name_color.setdefault(name, cmap(i/len(fnames)))
+
     for prop_name, fum_dct in obs_props.items():
         isflux = False
         if prop_name == "FLUXK#E":
@@ -887,21 +1150,22 @@ def plot_fumarole_props_foreach_tstep(
             _prepare_ticks(plt, [ax,], inner=True)
         # obs
         t_tmp = []
-        for name, values in fum_dct.items():
+        markers = ["o", "^", "s"]
+        for i, (name, values) in enumerate(fum_dct.items()):
             if isflux:
-                ax2.scatter(values[0], values[1], label=f"OBS: {name}", color=name_color[name])
+                ax2.scatter(values[0], values[1], label=f"OBS: {name}", color=name_color[name], marker=markers[i])
             else:
-                ax.scatter(values[0], values[1], label=f"OBS: {name}", color=name_color[name])
+                ax.scatter(values[0], values[1], label=f"OBS: {name}", color=name_color[name], marker=markers[i])
             t_tmp.extend(values[0]) # time
         # simulation results
-        start = 1990.0 #!
         props = sim_dct[prop_name]
+        styles = ["dashed", "dotted", "solid", "dashdot"]
         for i, name in enumerate(fnames):
             if isflux:
                 name = "Sum"
                 name_color.setdefault(name, cmap(0))
             time_ls = [t / 365.25 + start for t in props["time"]]
-            ax.plot(time_ls, props["name_v"][name], label=f"SIM: {name}", color=name_color[name])
+            ax.plot(time_ls, props["name_v"][name], label=f"SIM: {name}", color=name_color[name], linestyle=styles[i])
             # before start
             if min(t_tmp) <= start:
                 tls = np.linspace(min(t_tmp), start, 200)
@@ -910,7 +1174,7 @@ def plot_fumarole_props_foreach_tstep(
             if isflux:
                 break
         labelsize = 14
-        ax.set_xlim(min(tls) - 3.0, max((max(tls) + 30, max(time_ls))) + 3.0)
+        ax.set_xlim(min(t_tmp) - 3.0, min((max(t_tmp) + 30, time_ls[-1])) + 3.0)
         ax.set_xlabel("Year", fontsize=labelsize)
         labelname_map = {"FLUXK#E": "Energy Flux (MW)",
                          "TEMPC": "Temperature (℃)",
@@ -1130,6 +1394,37 @@ def get_regional_timeseries(dirpth: PathLike,
                 timeseries.append((props[i][0], clip_value(props[i][1], region)))
     return regionnal_timeseries
 
+def plt_p_k_relation(dirpth: PathLike,):
+    # plot pressure and permeability relation in caprock
+    sumpth_ls = get_fpth_in_timeseries(dirpth)
+    time_ls = []
+    xi_ls = []
+    p_ls = []
+    iterated = False
+    time0 = 0.0
+    time0_tmp = 0.0
+    for sumpth in tqdm(sumpth_ls):
+        props = load_snap(sumpth, ["PRES", "TRANFRMT"])
+        time = props[0][0]
+        if time==0.0 and time0_tmp>0.0:
+            iterated = True
+            time0 = time0_tmp
+        if iterated:
+            time += time0
+        time0_tmp = time
+        time_ls.append(time/365.25+1990.0)
+        p_ls.append(mean(clip_value(props[0][1], "capvent")))
+        xi_ls.append(mean(clip_value(props[1][1], "capvent")))
+    fig, ax1 = plt.subplots()
+    ax2 = ax1.twinx()
+    _prepare_ticks(plt, axes=[ax1, ax2])
+    ax1.plot(time_ls, p_ls, c="#696969")
+    ax2.plot(time_ls, xi_ls, c="#a9a9a9", linestyle="dashed")
+    savedir = Path(dirpth).joinpath("tstep").joinpath("capvent")
+    makedirs(savedir, exist_ok=True)
+    fig.savefig(savedir.joinpath("p_k.png"), dpi=200, bbox_inches="tight")
+    return
+
 def plt_regional_timeseries(dirpth: PathLike,
                             regions: List[Region],
                             prop_names: List[str]) -> None:
@@ -1229,9 +1524,7 @@ def time_variation(dirpth: PathLike,
         plt.close()
     return
 
-# TODO: move to top
-from os import getcwd
-from generate_input import modify_file
+
 def simlation_for_flowplot(sumpth: PathLike,
                            simdir: PathLike,
                            add_props=["FLUXI#E",
@@ -1280,10 +1573,11 @@ def simlation_for_flowplot(sumpth: PathLike,
 def plt_stream_line(sumpth: PathLike,
                     flux_props: List[str]=["FLUXI#T",
                                            "FLUXJ#T",
-                                           "FLUXK#T",
-                                           ]) -> None:
-    # 1. 質量フラックス・エネルギーフラックスをsumファイルを読み込み出力
-    # 2. 質量フラックス・エネルギーフラックスを温度場上に保存する
+                                           "FLUXK#T",],
+                    axis="Y",
+
+                                           ) -> None:
+    
     assert len(flux_props)==3
     sumpth = Path(sumpth)
     cond_dir = sumpth.parent
@@ -1296,27 +1590,38 @@ def plt_stream_line(sumpth: PathLike,
                "FLUXI#E",
                "FLUXJ#E",
                "FLUXK#E",]
-    outpth = simlation_for_flowplot(sumpth, simdir, add_props=flux_ls)
+    outpth = simdir.joinpath("tmp.0000.SUM")
+    if not outpth.exists():
+        simlation_for_flowplot(sumpth, simdir, add_props=flux_ls)
+
     values = load_snap(outpth, flux_props)
     nxyz = NX*NY*NZ
     total_flux = np.log10(np.sqrt(np.square(np.array(values[flux_ls.index(flux_props[0])][1])) \
                                 + np.square(np.array(values[flux_ls.index(flux_props[1])][1])) \
                                 + np.square(np.array(values[flux_ls.index(flux_props[2])][1]))))
+
     plot_values(total_flux.tolist()[:nxyz],
                 "Log Total Mass Flux (t/day)",
                 simdir,
-                axis="Y",
+                axis=axis,
                 vmin=-4.0,
                 vmax=4.0,
                 indexes=[20],
                 flux=(values[0][1][:nxyz],
                       values[1][1][:nxyz],
-                      values[2][1][:nxyz])
+                      values[2][1][:nxyz]),
+                xlim=(-750.0, 750.0),
+                ylim=None,
+                delete_spines=("right", "top", "bottom", "left"),
+                show_conduit_boundary=True
                 )
 
-# TODO:
-def temperature_speed():
-    return
+def calc_liq500_statistic(sg500_dct: Dict[int, float]) -> Dict[Literal["ave", "min", "max"],
+                                                              float]:
+    sg500_ls = [sg500_dct[m] for m in sg500_dct]
+    return {"ave": 1.0-mean(sg500_ls),
+            "min": 1.0-min(sg500_ls),
+            "max": 1.0-max(sg500_ls)}
 
 def liq_sat_at500(sumpth: PathLike,) -> Dict[int, float]:
     sumpth = Path(sumpth)
@@ -1356,165 +1661,228 @@ def liq_sat_at500(sumpth: PathLike,) -> Dict[int, float]:
                 if topo_ls[mtmp] not in IDX_SUBSURF:
                     sg500_dct.setdefault(m, sg_ls[m])
                     continue
-    sg500_ls = [sg500_dct[m] for m in sg500_dct]
+    
+    dct = calc_liq500_statistic(sg500_dct)
 
     with open(sumpth.parent.joinpath("liq_sat_500m.txt"), "w") as f:
-        f.write(f"ave: {1.0-mean(sg500_ls)}\n")
-        f.write(f"min: {1.0-min(sg500_ls)}\n")
-        f.write(f"max: {1.0-max(sg500_ls)}\n")
+        f.write(f"ave: {dct["ave"]}\n")
+        f.write(f"min: {dct["min"]}\n")
+        f.write(f"max: {dct["max"]}\n")
 
     return sg500_dct
 
+def calc_tempe_change_rate(dirpth: PathLike,
+                           criteria: Tuple[float,float]=(300.0, 500.0)) -> Dict[str, Dict[Union[float, str], float]]:
+    # 温度上昇速度の最大値・最小値・平均
+    # 300℃→500℃まで上昇するのにかかった時間
+    # 参考速度：７か月で約300℃
+    # 1998.7946381949598で174.9267629211131, 1999/5/17で482℃
+    global FUMAROLE_IJK
+    get_fumarole_ijk()
 
+    dirpth = Path(dirpth)
+    fpth_ls = get_fpth_in_timeseries(dirpth)
+    time_ls = []
+    props_ls: List[Dict[str, float]] = []
+    time0, time = 0.0, 0.0
+    itern0: str = None
+    for fpth in fpth_ls:
+        values = load_snap(fpth, ["TEMPC"])
+        timetmp = values[0][0]
+        m = re.search(r"ITER_\d+", str(fpth.parent))
+        if m is not None:
+            iterntmp = m.group()
+        # fix time
+        if m is None:
+            time0 = timetmp
+            time = timetmp
+        elif itern0 is None and m is not None:
+            time = time0 + timetmp
+            itern0 = iterntmp
+        elif itern0 != iterntmp:
+            time0 = time
+            itern0 = iterntmp
+            time = time0 + timetmp
+        else:
+            time = time0 + timetmp
+        time_ls.append(time)
+        props_ls.append(get_fumarole_prop(
+            values[0][1],
+            "TEMPC",
+            calc_average=True))
 
-from utils import calc_m, calc_press_air
-from constants import IDX_AIR, IDX_LAND, IDX_VENT, DXYZ
+    criteria: Tuple[float, float] = (300.0, 500.0)
+    fumarole_times: Dict[str, Dict[Union[float, str], Union[float, Tuple[float, float]]]] = {}
+    for time, fumarole_prop in zip(time_ls, props_ls):
+        for fname, v in fumarole_prop.items():
+            criteria_time: Dict[float, float] = fumarole_times.setdefault(fname, {})
+            if v > criteria[0]:
+                criteria_time.setdefault(criteria[0], time)
+            if v > criteria[1]:
+                criteria_time.setdefault(criteria[1], time)
+    for fname, criteria_time in fumarole_times.items():
+        if len(criteria_time) < 2:
+            criteria_time["speed"] = None
+            criteria_time["last prop"] = (time_ls[-1]/365.25, props_ls[-1][fname])
+        else:
+            t0 = criteria_time[criteria[0]]
+            t1 = criteria_time[criteria[1]]
+            criteria_time["speed"] = (criteria[1]-criteria[0])/(t1-t0)*365.25  # ℃/year
+            criteria_time["last prop"] = (time_ls[-1]/365.25, props_ls[-1][fname])
+    
+    # save in text
+    with open(dirpth.joinpath("fumarole_time_temperature.txt"), "w") as f:
+        f.write(f"criteria: {criteria[0]}, {criteria[1]}\n")
+        for fname, criteria_time in fumarole_times.items():
+            time0 = criteria_time.get(criteria[0], "None")
+            time1 = criteria_time.get(criteria[1], "None")
+            if isinstance(time0, float):
+                time0 /= 365.25
+            if isinstance(time1, float):
+                time1 /= 365.25
+            f.write(f"{fname}: {time0}, {time1}, {criteria_time["speed"]} (℃/year), last prop: {criteria_time["last prop"][0]}, {criteria_time["last prop"][1]}\n")
+
+    return fumarole_times
 
 # TODO: 温度の上昇速度計算(定量的な基準で)
 # → TODO: 変化点が分かれば、そこを1999/1/1としてプロット（論文用にきれいに直す）
-# TODO: 流速ベクトルの計算・可視化（とりあえず準定常状態・キャップロックの浸透率を動的に変化させた場合か）
 # TODO: 地盤膨張・全磁力計算結果と観測データの比較（平均などで比較したほうがよいか）
+# TODO: 計算領域の図 (GMT)
 
 if __name__ == "__main__":
-    # plt_stream_line(r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_15000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7\tmp.0017.SUM",)
-    # check_convergence(r"E:\tarumai4")
-    # cellid_props, srcid_props, time = load_sum(r"E:\tarumai\200.0_0.0_100.0_10.0\tmp.0000.SUM")
-    # for i, (_, prop) in enumerate(cellid_props.items()):
-    #     if i == 0:
-    #         print(prop)
-    #     if isnan(prop["PRES"]):
-    #         print(i)
-
-    # dirpth = r"E:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_35000.0_10.0_1.0_v_d_dyn10000000.0_brit"
-    # # fpth = dirpth + r"\tmp.0064.SUM"    
-    # print(progress_time(dirpth) / 365.25)
+    dirpth_ls = [
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_35000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_35000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_35000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_35000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_30000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_15000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_20000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_25000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_30000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_15000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_20000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_25000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_30000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_35000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_100000.0_v\unrest\900.0_0.0_15000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_100000.0_v\unrest\900.0_0.0_20000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_100000.0_v\unrest\900.0_0.0_25000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_100000.0_v\unrest\900.0_0.0_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_100000.0_v\unrest\900.0_0.0_35000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_v\unrest\900.0_0.0_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_v\unrest\900.0_0.0_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_v\unrest\900.0_0.0_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_v\unrest\900.0_0.0_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10000.0_v\unrest\900.0_0.0_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_15000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_20000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_25000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_30000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_15000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_20000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_25000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_30000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_35000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_100000.0_v\unrest\900.0_0.0_15000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_100000.0_v\unrest\900.0_0.0_20000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_100000.0_v\unrest\900.0_0.0_25000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_100000.0_v\unrest\900.0_0.0_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_100000.0_v\unrest\900.0_0.0_35000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_v\unrest\900.0_0.0_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_v\unrest\900.0_0.0_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_v\unrest\900.0_0.0_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_v\unrest\900.0_0.0_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_v\unrest\900.0_0.0_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_15000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_20000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_25000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_30000.0_10.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_v\unrest\900.0_0.1_15000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_v\unrest\900.0_0.1_20000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_v\unrest\900.0_0.1_25000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_v\unrest\900.0_0.1_30000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10.0_v\unrest\900.0_0.1_35000.0_10.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_15000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_20000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_25000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_35000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_15000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_20000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_25000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_35000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_15000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_20000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_1000.0_10.0_1.0_v\unrest\900.0_0.0_25000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_15000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_20000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_25000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_30000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_35000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_100000.0_v\unrest\900.0_0.1_35000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_1000.0_10000.0_v\unrest\900.0_0.1_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_20000.0_10.0_1.0_v_d_dyn10000",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_25000.0_10.0_1.0_v_d_dyn10000",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_30000.0_10.0_1.0_v_d_dyn10000",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_35000.0_10.0_1.0_v_d_dyn10000",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_15000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_20000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_25000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_30000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_35000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7"
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_15000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_20000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_25000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_100000.0_v\unrest\900.0_0.1_30000.0_10000.0_100000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_15000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_20000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_25000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_30000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_v\unrest\900.0_0.1_35000.0_10000.0_v_d",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_15000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_20000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_25000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_30000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_35000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10.0_1.0_v\unrest\900.0_0.0_20000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_1.0_v\unrest\900.0_0.0_15000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_1.0_v\unrest\900.0_0.0_20000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_1.0_v\unrest\900.0_0.0_25000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.0_10000.0_10000.0_1.0_v\unrest\900.0_0.0_30000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_15000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_20000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_25000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_30000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_35000.0_10.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_15000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_20000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_25000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_30000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        # r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_35000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7",
+        ]
+    for dirpth in dirpth_ls:
+        plot_fumarole_props_foreach_tstep(dirpth,
+                                          cache_fpth=r"F:\tarumai2\summary\unrest\condition_fumarole_times.pkl",
+                                          reference_year=1999.0)
     
-    # # plot_results(
-    # #     pth, ("Y"), False, None, None, ["FLUXK#E",]
-    # # )
-    # plot_results(
-    #     fpth,
-    #     ("Y"),
-    #     False,
-    #     10.0,
-    #     500.0,
-    #     [
-    #         "TEMPC",
-    #     ],
-    # )
-    # plot_results(
-    #     fpth,
-    #     ("Y"),
-    #     False,
-    #     0.0,
-    #     1.0,
-    #     [
-    #         "SAT#GAS",
-    #     ],
-    # )
-    # plot_results(
-    #     fpth,
-    #     ("Y"),
-    #     False,
-    #     0.0,
-    #     10.0,
-    #     [
-    #         "PRES",
-    #     ],
-    # )
-    
-    # get_latest_fumarole_prop(dirpth, "TEMPC")
-    # get_latest_fumarole_prop(dirpth, "FLUXK#E")
-
-    # pth = r"E:\tarumai2\900.0_0.1_10000.0_10.0_1.0_v\unrest\900.0_0.1_15000.0_10.0_100000.0_v\ITER_3"
-    # pth = r"E:\tarumai2\900.0_0.0_100.0_10000.0_v"
-    # get_latest_fumarole_prop(pth, "TEMPC")
-    # check_convergence_single(pth)
-    # # get_latest_fumarole_prop(pth, "FLUXK#E")
-    # # load_results_and_plt_conv(pth)
-    
-    dirpth = r"F:\tarumai2\900.0_0.1_10000.0_10000.0_1.0_v\unrest\900.0_0.1_30000.0_10000.0_1.0_v_d_dyn100000.0_brit_pf2.7"
-    print(progress_time(dirpth) / 365.25)
-    # plot_sum_foreach_tstep(dirpth,
-    #                        ("Y",),
-    #                        ["TEMPC",
-    #                         "SAT#GAS",
-    #                         "PRES",
-    #                         "COMP1T",
-    #                         "DENT",
-    #                         "PRESFDYN",
-    #                         "PFLDFACT",
-    #                         "TRANFRMT",
-    #                         ], 
-    #                         ([20,],), False, 
-    #                         ((0.0, 500.0), 
-    #                          (0.0, 1.0), 
-    #                          (0.0, 15.0),
-    #                          (0.0, 0.1),
-    #                          (0.0, 1500.0),
-    #                          (0.0, 30.0), (-1.0, 1.0),(0.0, 0.4),
-    #                          ))
-    # plot_sum_foreach_tstep(dirpth, ("Y",), ["TEMPC", "SAT#GAS", "PRES",], ([20,],), False, ((-100.0, 100.0), (-1.0, 1.0), (-10.0, 10.0),), diff=True)
-    # plot_fumarole_props_foreach_tstep(dirpth)
-    # plt_regional_timeseries(dirpth, ["surface", "conduit", "capvent", "aquifer"], ["TEMPC", "SAT#GAS", "PRES", "COMP1T", "DENT", "TRANFRMT","PFLDFACT",])
-    # plt_regional_timeseries(dirpth, ["surface", "conduit", "capvent", "aquifer"], ["TEMPC", "SAT#GAS", "PRES", "COMP1T", "DENT",])
-    # img2mov(dirpth + r"\tstep\PRES\Y",)
-    # img2mov(dirpth + r"\tstep\SAT#GAS\Y",)
-    # img2mov(dirpth + r"\tstep\TEMPC\Y",)
-    # img2mov(dirpth + r"\tstep\COMP1T\Y",)
-    # plt_warning_tstep(dirpth)
-    
-    # time_variation(r"F:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_25000.0_10.0_100000.0_v_d",
-    #                ["PRES"])
-
-    # dirpth_ls = [r"E:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_15000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_20000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_25000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_30000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_100000.0_v\unrest\900.0_0.0_35000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_15000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_20000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_25000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_30000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_1000.0_10.0_v\unrest\900.0_0.0_35000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_15000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_20000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_25000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_30000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_100000.0_v\unrest\900.0_0.0_35000.0_10.0_100000.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_15000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_20000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_25000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_30000.0_10.0_v_d",
-    #              r"E:\tarumai2\900.0_0.0_10000.0_10.0_v\unrest\900.0_0.0_35000.0_10.0_v_d",
-    #              ]
-    # for dirpth in dirpth_ls:
-    #     print(dirpth)
-    #     plot_sum_foreach_tstep(dirpth,
-    #                        ("Y",),
-    #                        ["TEMPC",
-    #                         "SAT#GAS",
-    #                         "PRES",
-    #                         "COMP1T",
-    #                         ], 
-    #                         ([20,],), False, 
-    #                         ((0.0, 500.0), 
-    #                          (0.0, 1.0), 
-    #                          (0.0, 15.0),
-    #                          (0.0, 0.1),
-    #                          ))
-
-    # # dirpth += ""
-    # plot_sum_foreach_tstep(dirpth, ("Y",), ["FLUXK#E",], ([20,],), False, )
-    # img2mov(dirpth + r"\tstep\PRES\Y",)
-    # img2mov(dirpth + r"\tstep\TEMPC\Y",)
-    # img2mov(dirpth + r"\tstep\COMP1T\Y",)
-    # img2mov(dirpth + r"\tstep\SAT#GAS\Y",)
-    # img2mov(dirpth + r"\tstep\PFLDFACT\Y",)
-    # img2mov(dirpth + r"\tstep\FLUXK#E\Y")
-    # # print(progress_time(dirpth) / 365.25)
-    # # get_latest_fumarole_prop(dirpth, "TEMPC")
-    # plt_warning_tstep(dirpth)
-
-    # kill(37348, 15)
+    # plot_fumarole_props_foreach_tstep(r"F:\tarumai2\900.0_0.1_1000.0_10.0_100000.0_v\unrest\900.0_0.1_35000.0_10.0_100000.0_v_d",
+    #                                   cache_fpth=r"F:\tarumai2\summary\unrest\condition_fumarole_times.pkl",
+    #                                                                             reference_year=1999.0)
     pass

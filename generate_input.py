@@ -32,8 +32,6 @@ from utils import (
     stack_from_center,
     calc_press_air,
     calc_xco2_rain,
-    calc_kh,
-    calc_kv,
     calc_eta,
     calc_D,
     calc_F,
@@ -1785,6 +1783,7 @@ def modify_file(refpth,
     # lines = [lines[i] for i in range(len(lines)) if i not in delete_index]
     if tend is None:
         tend = TIME_END
+    null_before = False
     with open(tpth, "w", encoding="utf-8") as f:
         for ln, line in enumerate(lines):
             if ln in delete_index:
@@ -1797,10 +1796,10 @@ def modify_file(refpth,
                     f.write(prop_names)
                 if "LICENSE\n" in line:
                     f.write(line)
-                    f.write("'"+LICENSE_PTH+"' /")
+                    f.write("'"+LICENSE_PTH+"' /\n")
                 if "LOADEOS" in line:
                     f.write(line)
-                    f.write("'"+EOS_PTH+"' /")
+                    f.write("'"+EOS_PTH+"' /\n")
                 continue
             if ln == ln_insert_props:
                 # TEMPC
@@ -1852,9 +1851,12 @@ def modify_file(refpth,
                     f.write(f"TIME\n")
                     f.write(f"    {time} /\n")
                     f.write(f"\n")
-            if "LICENSE" in line:
-                f.w
-
+            if line == "\n":
+                if null_before:
+                    continue
+                null_before = True
+            else:
+                null_before = False
             f.write(line)
 
 def generate_from_params(

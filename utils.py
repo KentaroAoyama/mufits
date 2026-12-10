@@ -6,7 +6,7 @@ from math import log10, log, isnan
 from copy import deepcopy
 
 import numpy as np
-from scipy.integrate import quad
+# from scipy.integrate import quad
 import pickle
 from matplotlib import pyplot as plt
 from pyproj import Transformer
@@ -140,22 +140,22 @@ def _kh_i(z: float, A: float, B: float) -> float:
     return 0.5 * A * B * z**2
 
 
-def calc_kh(z0: float, z1: float) -> float:
-    """Calculate combined permeability in horizontal axis assuming the
-    depth dependence of permeability reported in Manning and Ingebritsen (1999)
+# def calc_kh(z0: float, z1: float) -> float:
+#     """Calculate combined permeability in horizontal axis assuming the
+#     depth dependence of permeability reported in Manning and Ingebritsen (1999)
 
-    Args:
-        z0 (float): Elevation of lower limit of the layer (m)
-        z1 (float): Elevation of upper limit of the layer (m)
+#     Args:
+#         z0 (float): Elevation of lower limit of the layer (m)
+#         z1 (float): Elevation of upper limit of the layer (m)
 
-    Returns:
-        float: Combined permeability (m^2)
-    """
-    assert z1 > z0
-    # A = 10.0**MIA
-    # B = 10.0**MIB
-    # return (_kh_i(z1, A, B) - _kh_i(z0, A, B)) / (z1 - z0) / 9.869233 * 1.0e16
-    return quad(calc_k_z, z0, z1)[0] / (z1 - z0)
+#     Returns:
+#         float: Combined permeability (m^2)
+#     """
+#     assert z1 > z0
+#     # A = 10.0**MIA
+#     # B = 10.0**MIB
+#     # return (_kh_i(z1, A, B) - _kh_i(z0, A, B)) / (z1 - z0) / 9.869233 * 1.0e16
+#     return quad(calc_k_z, z0, z1)[0] / (z1 - z0)
 
 
 def _kz_inv(z: float) -> float:
@@ -167,23 +167,23 @@ def _kv_i(z: float, A: float, B: float) -> float:
     return log(z) / A * B
 
 
-def calc_kv(z0: float, z1: float) -> float:
-    """Calculate combined permeability in vertical axis assuming the
-    depth dependence of permeability reported in Manning and Ingebritsen (1999)
+# def calc_kv(z0: float, z1: float) -> float:
+#     """Calculate combined permeability in vertical axis assuming the
+#     depth dependence of permeability reported in Manning and Ingebritsen (1999)
 
-    Args:
-        z0 (float): Elevation of lower limit of the layer (m)
-        z1 (float): Elevation of upper limit of the layer (m)
+#     Args:
+#         z0 (float): Elevation of lower limit of the layer (m)
+#         z1 (float): Elevation of upper limit of the layer (m)
 
-    Returns:
-        float: Combined permeability (m^2)
-    """
-    assert z1 > z0
-    # A = 10.0**MIA
-    # B = 10.0**MIB
-    # bottom = (_kv_i(z1, A, B) - _kv_i(z0, A, B)) / (z1 - z0)
-    # return 1.0 / bottom /  9.869233 * 1.0e16
-    return (z1 - z0) / quad(_kz_inv, z0, z1)[0]
+#     Returns:
+#         float: Combined permeability (m^2)
+#     """
+#     assert z1 > z0
+#     # A = 10.0**MIA
+#     # B = 10.0**MIB
+#     # bottom = (_kv_i(z1, A, B) - _kv_i(z0, A, B)) / (z1 - z0)
+#     # return 1.0 / bottom /  9.869233 * 1.0e16
+#     return (z1 - z0) / quad(_kz_inv, z0, z1)[0]
 
 
 def condition_to_dir(

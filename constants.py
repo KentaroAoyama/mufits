@@ -79,6 +79,7 @@ CACHE_DIR = Path.cwd().joinpath("cache")
 CACHE_DEM_FILENAME = "dem.pickle" # need not to be changed
 CACHE_SEA_FILENAME = "sea.pickle" # need not to be changed
 ALIGN_CENTER = True
+# X, Yはutils.stack_from_centerでメッシュを作成し、Zはutils.stack_from_0で作成することをコードブロック全体で想定している
 DXYZ = (
     [
         743.00834,
